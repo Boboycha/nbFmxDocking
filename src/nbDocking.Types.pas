@@ -245,6 +245,7 @@ type
     destructor Destroy; override;
 
     procedure Activate; reintroduce;
+    procedure FocusAfterDock; virtual;
     procedure Deactivate; reintroduce;
     (* Default = True; override чтобы заблокировать закрытие. *)
     function CanClose: Boolean; virtual;
@@ -1238,8 +1239,9 @@ begin
   FActionsBar.Parent := FHeaderContent;
   FActionsBar.Align := TAlignLayout.Right;
   FCaptionLabel.Parent := FHeaderContent;
-  FCaptionLabel.AutoSize := True;
+  FCaptionLabel.WordWrap := False;
   FCaptionLabel.Align := TAlignLayout.Left;
+  FCaptionLabel.AutoSize := True;
   FLeftActionsBar.Parent := FHeaderContent;
   FLeftActionsBar.Align := TAlignLayout.Left;
   FCaptionEdit.Parent := FHeaderContent;
@@ -1291,6 +1293,11 @@ begin
   if FActive = AValue then Exit;
   FActive := AValue;
   UpdateStrokeForActive;
+end;
+
+procedure TnbDockingPaneContent.FocusAfterDock;
+begin
+  // Content with an input control may restore focus after reparenting.
 end;
 
 procedure TnbDockingPaneContent.Activate;

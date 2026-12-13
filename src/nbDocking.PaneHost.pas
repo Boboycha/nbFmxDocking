@@ -79,6 +79,9 @@ type
   end;
 
   TPaneHostTab = class
+  private
+    FCloseIdentity: IInterface;
+    FClosing: Boolean;
   public
     Caption: string;
     CustomCaption: Boolean;
@@ -99,6 +102,7 @@ type
     FTree: TPaneTree;
     FActiveLeaf: TPaneLeaf;
     FTabs: TObjectList<TPaneHostTab>;
+    FDeferredTabClose: IInterface;
     FActiveTabIndex: Integer;
     FTabButtons: TObjectList<TRectangle>;
     FWorkspaceLayout: TLayout;
@@ -141,6 +145,11 @@ type
     FCurrentDropLeaf: TPaneLeaf;
     FCurrentDropHit: TDropHitResult;
     FCurrentDropIsRoot: Boolean;
+    {$IFDEF MACOS}
+    FTabDragTimer: TTimer;
+    FTabDragIdentity: IInterface;
+    FTabDragLastPoint: TPointF;
+    {$ENDIF}
     FTabDragIndex: Integer;
     FTabDragStartX: Single;
     FTabDragStartY: Single;
@@ -187,12 +196,19 @@ type
     function NextGroupCaption: string;
     function CreateDefaultContent: TnbDockingPaneContent;
     procedure EnsurePrimaryTab;
+    procedure ExtractTab(AIndex: Integer; out ACaption: string;
+      out AActiveLeaf: TPaneLeaf; out ANode: TPaneNode);
+    function AdoptTab(const ACaption: string; var ANode: TPaneNode;
+      AActiveLeaf: TPaneLeaf): Integer;
+    function AdoptAtPoint(const AScreenPoint: TPointF; var ANode: TPaneNode;
+      AActiveLeaf: TPaneLeaf): Boolean;
     procedure SaveActiveTabState;
     function CaptionForTab(ATab: TPaneHostTab; const AFallback: string): string;
     function CountGroupPanes(ATree: TPaneTree): Integer;
     function FirstGroupPaneLeaf(ATree: TPaneTree): TPaneLeaf;
     procedure UpdateTabCaptionFromTree(ATab: TPaneHostTab);
     procedure ActivateTabIndex(AIndex: Integer);
+    function PrepareClose(var AIndex: Integer; ALeaf: TPaneLeaf): Boolean;
     procedure RemoveActiveTabIfEmpty;
     procedure UpdateTabButtonStates;
     procedure RebuildTabButtons;
@@ -210,7 +226,12 @@ type
     procedure HandleTabButtonMouseLeave(Sender: TObject);
     procedure UpdateTabDrag(const AScreenPt: TPointF);
     procedure FinishTabDrag(const AScreenPt: TPointF);
+    {$IFDEF MACOS}
+    procedure CheckTabDragRelease(Sender: TObject);
+    {$ENDIF}
     procedure CancelTabDrag;
+    function SplitAt(ATarget: TPaneLeaf; ADirection: TSplitDirection;
+      ANewContent: TnbDockingPaneContent): TPaneLeaf;
     function SplitRoot(ADirection: TSplitDirection;
       ANewContent: TnbDockingPaneContent): TPaneLeaf;
     procedure HandleTabCloseButtonMouseDown(Sender: TObject; Button: TMouseButton;
@@ -329,6 +350,8 @@ type
       AContent: TnbDockingPaneContent): Integer;
     function AddTabWithTree(const ACaption: string; ANode: TPaneNode;
       AActiveLeaf: TPaneLeaf = nil): Integer;
+    function MoveTabTo(AIndex: Integer; ATarget: TnbDockingPaneHost;
+      const ADropPoint: TPointF; AAsTab: Boolean): Boolean;
     function TakeTabTree(AIndex: Integer; out ACaption: string;
       out AActiveLeaf: TPaneLeaf): TPaneNode;
     procedure UpdateExternalTabDrag(const AScreenPoint: TPointF);
@@ -421,10 +444,159 @@ type
 implementation
 
 uses
-  FMX.Forms;
+  FMX.Forms
+  {$IFDEF MACOS}
+  , FMX.Platform, Macapi.AppKit, Macapi.Helpers
+  {$ENDIF}
+  ;
 
 type
   TControlAccess = class(TControl);
+  {$IFDEF MACOS}
+  // Cocoa FMX forwards the activation click only to automatic-drag controls.
+  // Keep the host's existing mouse-driven drag; do not start native drag/drop.
+  TPaneTabButton = class(TRectangle)
+  protected
+    procedure BeginAutoDrag; override;
+  end;
+  {$ENDIF}
+  IDeferredTabClose = interface
+    ['{AC3841BB-4377-43BC-9AE6-6B40867DF279}']
+    function IndexOf(const AIdentity: IInterface): Integer;
+    procedure Request(const AIdentity: IInterface);
+    procedure Deliver(const AIdentity: IInterface);
+    procedure Stop;
+  end;
+
+  TCloseCheckedContents = class(TComponent)
+  private
+    FItems: TList<TnbDockingPaneContent>;
+  protected
+    procedure Notification(AComponent: TComponent; Operation: TOperation); override;
+  public
+    constructor Create; reintroduce;
+    destructor Destroy; override;
+    function Next(ATree: TPaneTree): TnbDockingPaneContent;
+  end;
+
+  TDeferredTabClose = class(TInterfacedObject, IDeferredTabClose)
+  private
+    FHost: TnbDockingPaneHost;
+    function IndexOf(const AIdentity: IInterface): Integer;
+    function MayClose(const AIdentity: IInterface): Boolean;
+  public
+    constructor Create(AHost: TnbDockingPaneHost);
+    procedure Request(const AIdentity: IInterface);
+    procedure Deliver(const AIdentity: IInterface);
+    procedure Stop;
+  end;
+
+constructor TCloseCheckedContents.Create;
+begin
+  inherited Create(nil);
+  FItems := TList<TnbDockingPaneContent>.Create;
+end;
+
+destructor TCloseCheckedContents.Destroy;
+begin
+  if FItems <> nil then
+    for var Content in FItems do Content.RemoveFreeNotification(Self);
+  FreeAndNil(FItems);
+  inherited;
+end;
+
+procedure TCloseCheckedContents.Notification(AComponent: TComponent; Operation: TOperation);
+begin
+  inherited;
+  if (Operation = opRemove) and (FItems <> nil) then
+    FItems.Remove(TnbDockingPaneContent(AComponent));
+end;
+
+function TCloseCheckedContents.Next(ATree: TPaneTree): TnbDockingPaneContent;
+var Candidate: TnbDockingPaneContent;
+begin
+  Candidate := nil;
+  if ATree <> nil then
+    ATree.EnumerateLeaves(
+      procedure(Leaf: TPaneLeaf)
+      begin
+        if (Candidate = nil) and (Leaf.Content <> nil) and
+           (FItems.IndexOf(Leaf.Content) < 0) then Candidate := Leaf.Content;
+      end);
+  Result := Candidate;
+  if Result <> nil then
+  begin
+    FItems.Add(Result);
+    Result.FreeNotification(Self);
+  end;
+end;
+
+constructor TDeferredTabClose.Create(AHost: TnbDockingPaneHost);
+begin
+  inherited Create;
+  FHost := AHost;
+end;
+
+procedure TDeferredTabClose.Request(const AIdentity: IInterface);
+var State: IDeferredTabClose; Identity: IInterface;
+begin
+  if (FHost = nil) or (AIdentity = nil) or not MayClose(AIdentity) then Exit;
+  State := Self;
+  Identity := AIdentity;
+  // Retain cancellable state and identity, never a host or tab object pointer.
+  TThread.ForceQueue(nil,
+    procedure
+    begin
+      State.Deliver(Identity);
+    end);
+end;
+
+function TDeferredTabClose.IndexOf(const AIdentity: IInterface): Integer;
+begin
+  Result := -1;
+  if (FHost = nil) or (csDestroying in FHost.ComponentState) or
+     (FHost.FTabs = nil) then Exit;
+  for var I := 0 to FHost.FTabs.Count - 1 do
+    if FHost.FTabs[I].FCloseIdentity = AIdentity then Exit(I);
+end;
+
+function TDeferredTabClose.MayClose(const AIdentity: IInterface): Boolean;
+var Host: TnbDockingPaneHost; Index: Integer; Content: TnbDockingPaneContent;
+  Checked: TCloseCheckedContents;
+begin
+  Result := False;
+  Host := FHost;
+  if Host = nil then Exit;
+  Checked := TCloseCheckedContents.Create;
+  try
+    // CanClose may restore/move an editor or remove a pane. Resolve identity
+    // and current members again after each query; never keep a leaf/index.
+    while FHost = Host do
+    begin
+      Index := IndexOf(AIdentity);
+      if Index < 0 then Exit;
+      Content := Checked.Next(Host.FTabs[Index].Tree);
+      if Content = nil then Exit(True);
+      if not Content.CanClose then Exit;
+    end;
+  finally
+    Checked.Free;
+  end;
+end;
+
+procedure TDeferredTabClose.Deliver(const AIdentity: IInterface);
+var Index: Integer;
+begin
+  if not MayClose(AIdentity) then Exit;
+  Index := IndexOf(AIdentity);
+  if Index >= 0 then FHost.CloseTab(Index);
+end;
+
+procedure TDeferredTabClose.Stop;
+begin
+  FHost := nil;
+end;
+
 
 function BlendAlphaColor(A, B: TAlphaColor; AWeight: Single): TAlphaColor;
 var
@@ -468,6 +640,7 @@ constructor TPaneHostTab.Create(const ACaption: string);
 begin
   inherited Create;
   Caption := ACaption;
+  FCloseIdentity := TInterfacedObject.Create;
   CustomCaption := False;
   Tree := TPaneTree.Create;
   ActiveLeaf := nil;
@@ -478,6 +651,31 @@ begin
   Tree.Free;
   inherited;
 end;
+
+{$IFDEF MACOS}
+procedure TPaneTabButton.BeginAutoDrag;
+var
+  MouseService: IFMXMouseService;
+  P: TPointF;
+  Event: NSEvent;
+  Shift: TShiftState;
+begin
+  if not TPlatformServices.Current.SupportsPlatformService(IFMXMouseService,
+    MouseService) then Exit;
+  P := ScreenToLocal(MouseService.GetMousePos);
+  Shift := [ssLeft];
+  Event := TNSApplication.Wrap(TNSApplication.OCClass.sharedApplication).currentEvent;
+  if Event <> nil then
+  begin
+    if Event.modifierFlags and NSShiftKeyMask <> 0 then Include(Shift, ssShift);
+    if Event.modifierFlags and NSControlKeyMask <> 0 then Include(Shift, ssCtrl);
+    if Event.modifierFlags and NSAlternateKeyMask <> 0 then Include(Shift, ssAlt);
+    if Event.modifierFlags and NSCommandKeyMask <> 0 then Include(Shift, ssCommand);
+    if Event.clickCount = 2 then Include(Shift, ssDouble);
+  end;
+  MouseDown(TMouseButton.mbLeft, Shift, P.X, P.Y);
+end;
+{$ENDIF}
 
 { TnbDockingPaneHost }
 
@@ -695,6 +893,12 @@ end;
 
 destructor TnbDockingPaneHost.Destroy;
 begin
+  {$IFDEF MACOS}
+  FreeAndNil(FTabDragTimer);
+  {$ENDIF}
+  if FDeferredTabClose <> nil then
+    (FDeferredTabClose as IDeferredTabClose).Stop;
+  FDeferredTabClose := nil;
   if FTabBarHost <> nil then
   begin
     FTabBarHost.RemoveFreeNotification(Self);
@@ -1801,19 +2005,90 @@ end;
 function TnbDockingPaneHost.AddTabWithTree(const ACaption: string;
   ANode: TPaneNode; AActiveLeaf: TPaneLeaf): Integer;
 begin
+  Result := AdoptTab(ACaption, ANode, AActiveLeaf);
+end;
+
+function TnbDockingPaneHost.AdoptTab(const ACaption: string;
+  var ANode: TPaneNode; AActiveLeaf: TPaneLeaf): Integer;
+var
+  Tab: TPaneHostTab;
+begin
   Result := -1;
   if ANode = nil then Exit;
-  Result := AddTab(ACaption);
-  ReplaceTabTree(Result, ANode, AActiveLeaf);
+  EnsurePrimaryTab;
+  if (FTabs.Count = 1) and IsEmptyTab(FTabs[0]) then
+    Result := 0
+  else
+    Result := FTabs.Add(TPaneHostTab.Create(ACaption));
+  Tab := FTabs[Result];
+  Tab.Caption := ACaption;
+  // Install the root before exposing the new tab to activation callbacks.
+  Tab.Tree.OnChanged := nil;
+  try
+    Tab.Tree.SetRootNode(ANode);
+    ANode := nil;
+  finally
+    Tab.Tree.OnChanged := HandleTreeChanged;
+  end;
+  if AActiveLeaf = nil then AActiveLeaf := Tab.Tree.FirstLeaf;
+  Tab.ActiveLeaf := AActiveLeaf;
+  Tab.Tree.EnumerateLeaves(
+    procedure(Leaf: TPaneLeaf)
+    begin
+      if Leaf.Content = nil then Exit;
+      Leaf.Content.Parent := nil;
+      WireContent(Leaf.Content);
+    end);
+  Tab.CustomCaption := (Tab.Tree.LeafCount > 1) and (ACaption <> '');
+  if not Tab.CustomCaption then UpdateTabCaptionFromTree(Tab);
+  if Result <> FActiveTabIndex then
+    ActivateTabIndex(Result)
+  else
+  begin
+    FTree := Tab.Tree;
+    InternalSetActive(AActiveLeaf);
+    RebuildVisualTree;
+    RebuildTabButtons;
+  end;
+end;
+
+function TnbDockingPaneHost.MoveTabTo(AIndex: Integer; ATarget: TnbDockingPaneHost;
+  const ADropPoint: TPointF; AAsTab: Boolean): Boolean;
+var
+  Node: TPaneNode;
+  Leaf: TPaneLeaf;
+  Title: string;
+begin
+  Result := False;
+  if (ATarget = nil) or (ATarget = Self) or (AIndex < 0) or
+    (AIndex >= TabCount) then Exit;
+  Node := nil;
+  try
+    ExtractTab(AIndex, Title, Leaf, Node);
+    if Node = nil then Exit;
+    if AAsTab then
+      Result := ATarget.AdoptTab(Title, Node, Leaf) >= 0
+    else
+      Result := ATarget.AdoptAtPoint(ADropPoint, Node, Leaf);
+  finally
+    // Only an unclaimed root can be returned. A failed restore is never retried.
+    if Node <> nil then AdoptTab(Title, Node, Leaf);
+  end;
 end;
 
 function TnbDockingPaneHost.TakeTabTree(AIndex: Integer;
   out ACaption: string; out AActiveLeaf: TPaneLeaf): TPaneNode;
+begin
+  ExtractTab(AIndex, ACaption, AActiveLeaf, Result);
+end;
+
+procedure TnbDockingPaneHost.ExtractTab(AIndex: Integer;
+  out ACaption: string; out AActiveLeaf: TPaneLeaf; out ANode: TPaneNode);
 var
   Tab: TPaneHostTab;
   NewIndex: Integer;
 begin
-  Result := nil;
+  ANode := nil;
   ACaption := '';
   AActiveLeaf := nil;
   if (FTabs = nil) or (AIndex < 0) or (AIndex >= FTabs.Count) then Exit;
@@ -1833,7 +2108,7 @@ begin
       end;
     end);
   Tab.Tree.OnChanged := nil;
-  Result := Tab.Tree.ExtractRoot;
+  ANode := Tab.Tree.ExtractRoot;
 
   if AIndex = FActiveTabIndex then
   begin
@@ -1913,6 +2188,13 @@ function TnbDockingPaneHost.DockTreeAtScreenPoint(
   const AScreenPoint: TPointF; ANode: TPaneNode;
   AActiveLeaf: TPaneLeaf): Boolean;
 
+begin
+  Result := AdoptAtPoint(AScreenPoint, ANode, AActiveLeaf);
+end;
+
+function TnbDockingPaneHost.AdoptAtPoint(const AScreenPoint: TPointF;
+  var ANode: TPaneNode; AActiveLeaf: TPaneLeaf): Boolean;
+
   procedure WireNode(ACurrent: TPaneNode);
   var
     Split: TPaneSplit;
@@ -1936,6 +2218,7 @@ function TnbDockingPaneHost.DockTreeAtScreenPoint(
   end;
 
 var
+  Changed: TPaneTreeChangeEvent;
   LocalPoint: TPointF;
   TargetLeaf: TPaneLeaf;
   Hit: TDropHitResult;
@@ -1964,14 +2247,25 @@ begin
   if not Hit.HasZone then Exit;
 
   WireNode(ANode);
-  FBuilding := True;
+  Changed := FTree.OnChanged;
+  FTree.OnChanged := nil;
   try
     if TargetIsRoot then
       FTree.SplitRootWithNode(Hit.Direction, ANode)
     else
       FTree.SplitLeafWithNode(TargetLeaf, Hit.Direction, ANode);
+    ANode := nil;
   finally
-    FBuilding := False;
+    FTree.OnChanged := Changed;
+  end;
+  if Assigned(Changed) then
+  begin
+    FBuilding := True;
+    try
+      Changed(FTree);
+    finally
+      FBuilding := False;
+    end;
   end;
 
   if AActiveLeaf = nil then
@@ -1990,6 +2284,51 @@ begin
   ActivateTabIndex(AIndex);
 end;
 
+// OnTabClosed is a pre-removal notification. A listener may synchronously
+// close a peer, switch tabs or destroy this host. Only the retained state is
+// safe to inspect until it resolves the original tab again.
+function TnbDockingPaneHost.PrepareClose(var AIndex: Integer;
+  ALeaf: TPaneLeaf): Boolean;
+var
+  State: IDeferredTabClose;
+  Identity: IInterface;
+  Content: TnbDockingPaneContent;
+
+  function Resolve: Boolean;
+  begin
+    AIndex := State.IndexOf(Identity);
+    Result := AIndex >= 0;
+    if Result and (ALeaf <> nil) then
+      Result := (FActiveTabIndex = AIndex) and (FTree <> nil) and
+        (FActiveLeaf = ALeaf) and (FActiveLeaf.Content = Content);
+  end;
+
+begin
+  Result := False;
+  if (FTabs = nil) or (AIndex < 0) or (AIndex >= FTabs.Count) or
+    FTabs[AIndex].FClosing then Exit;
+  if FDeferredTabClose = nil then
+    FDeferredTabClose := TDeferredTabClose.Create(Self);
+  State := FDeferredTabClose as IDeferredTabClose;
+  Identity := FTabs[AIndex].FCloseIdentity;
+  FTabs[AIndex].FClosing := True;
+  try
+    Content := nil;
+    if ALeaf <> nil then
+    begin
+      Content := ALeaf.Content;
+      if (Content <> nil) and not Content.CanClose then Exit;
+      if not Resolve then Exit;
+    end;
+    if Assigned(FOnTabClosed) and ((ALeaf = nil) or (FTree.LeafCount <= 1)) then
+      FOnTabClosed(Self, AIndex);
+    Result := Resolve;
+  finally
+    AIndex := State.IndexOf(Identity);
+    if AIndex >= 0 then FTabs[AIndex].FClosing := False;
+  end;
+end;
+
 procedure TnbDockingPaneHost.CloseTab(AIndex: Integer);
 var
   Tab: TPaneHostTab;
@@ -1998,30 +2337,18 @@ var
   Content: TnbDockingPaneContent;
 
   procedure ReleaseContent(AContent: TnbDockingPaneContent);
-  var
-    QueuedContent: TnbDockingPaneContent;
-    FreeProc: TThreadProcedure;
   begin
     if AContent = nil then Exit;
     AContent.Deactivate;
     AContent.SetActive(False);
     UnwireContent(AContent);
-    AContent.Parent := nil;
-    QueuedContent := AContent;
-    FreeProc :=
-      procedure
-      begin
-        QueuedContent.Free;
-      end;
-    TThread.ForceQueue(TThread.CurrentThread, FreeProc);
+    // FMX tracks early owner destruction and removes the object from its pool.
+    // A queued closure with a raw pointer would free it a second time.
+    AContent.Release;
   end;
 begin
-  if (FTabs = nil) or (AIndex < 0) or (AIndex >= FTabs.Count) then Exit;
-
+  if not PrepareClose(AIndex, nil) then Exit;
   ClosedIndex := AIndex;
-  if Assigned(FOnTabClosed) then
-    FOnTabClosed(Self, ClosedIndex);
-
   Tab := FTabs[AIndex];
   Contents := TList<TnbDockingPaneContent>.Create;
   try
@@ -2318,22 +2645,69 @@ procedure TnbDockingPaneHost.HandleTabButtonMouseMove(Sender: TObject;
 var
   ScreenPt: TPointF;
 begin
-  if FTabDragIndex < 0 then Exit;
+  if (FTabDragIndex < 0) or (FTabDragIndex >= FTabs.Count) then Exit;
   if not (Sender is TControl) then Exit;
 
   if (not FTabDragActive)
      and ((Abs(X - FTabDragStartX) > PANE_TAB_DRAG_THRESHOLD)
           or (Abs(Y - FTabDragStartY) > PANE_TAB_DRAG_THRESHOLD)) then
+  begin
     FTabDragActive := True;
+    {$IFDEF MACOS}
+    // FMX may stop routing the drag to this form at the window boundary.
+    if FTabDragTimer = nil then
+    begin
+      FTabDragTimer := TTimer.Create(Self);
+      FTabDragTimer.Enabled := False;
+      FTabDragTimer.Interval := 32;
+      FTabDragTimer.OnTimer := CheckTabDragRelease;
+    end;
+    FTabDragIdentity := FTabs[FTabDragIndex].FCloseIdentity;
+    FTabDragTimer.Enabled := True;
+    {$ENDIF}
+  end;
 
   if FTabDragActive then
   begin
     ScreenPt := TControl(Sender).LocalToScreen(PointF(X, Y));
+    {$IFDEF MACOS}
+    FTabDragLastPoint := ScreenPt;
+    {$ENDIF}
     UpdateTabDrag(ScreenPt);
     if Assigned(FOnTabDragMove) then
       FOnTabDragMove(Self, FTabDragIndex, ScreenPt);
   end;
 end;
+
+{$IFDEF MACOS}
+procedure TnbDockingPaneHost.CheckTabDragRelease(Sender: TObject);
+var
+  Mouse: IFMXMouseService;
+  Btn: TControlAccess;
+  P: TPointF;
+begin
+  if not FTabDragActive or (FTabDragIndex < 0) or
+     (FTabDragIndex >= FTabButtons.Count) or (FTabDragIndex >= FTabs.Count) or
+     (FTabs[FTabDragIndex].FCloseIdentity <> FTabDragIdentity) or
+     not TPlatformServices.Current.SupportsPlatformService(IFMXMouseService, Mouse) then
+  begin
+    CancelTabDrag;
+    Exit;
+  end;
+  Btn := TControlAccess(FTabButtons[FTabDragIndex]);
+  P := Mouse.GetMousePos;
+  if (TNSEvent.OCClass.pressedMouseButtons and 1) <> 0 then
+  begin
+    if P = FTabDragLastPoint then Exit;
+    P := Btn.ScreenToLocal(P);
+    HandleTabButtonMouseMove(Btn, [ssLeft], P.X, P.Y);
+    Exit;
+  end;
+  P := Btn.ScreenToLocal(P);
+  Btn.Pressed := False;
+  HandleTabButtonMouseUp(Btn, TMouseButton.mbLeft, [], P.X, P.Y);
+end;
+{$ENDIF}
 
 procedure TnbDockingPaneHost.HandleTabButtonMouseUp(Sender: TObject;
   Button: TMouseButton; Shift: TShiftState; X, Y: Single);
@@ -2346,6 +2720,10 @@ begin
   if Button <> TMouseButton.mbLeft then Exit;
   if not (Sender is TControl) then Exit;
 
+  if FTabDragIndex < 0 then Exit;
+  {$IFDEF MACOS}
+  if FTabDragTimer <> nil then FTabDragTimer.Enabled := False;
+  {$ENDIF}
   TControlAccess(Sender).ReleaseCapture;
   TabIndex := FTabDragIndex;
   WasDragging := FTabDragActive;
@@ -2354,12 +2732,17 @@ begin
   if WasDragging then
   begin
     Handled := False;
-    if Assigned(FOnTabDragEnd) then
-      FOnTabDragEnd(Self, TabIndex, ScreenPt, Handled);
-    if Handled then
-      CancelTabDrag
-    else
-      FinishTabDrag(ScreenPt);
+    try
+      if Assigned(FOnTabDragEnd) then
+        FOnTabDragEnd(Self, TabIndex, ScreenPt, Handled);
+      if not Handled then
+      begin
+        UpdateTabDrag(ScreenPt);
+        FinishTabDrag(ScreenPt);
+      end;
+    finally
+      if FTabDragIndex >= 0 then CancelTabDrag;
+    end;
   end
   else
   begin
@@ -2428,41 +2811,23 @@ procedure TnbDockingPaneHost.HandleTabCloseButtonMouseDown(Sender: TObject;
   Button: TMouseButton; Shift: TShiftState; X, Y: Single);
 var
   TabIndex: Integer;
-  AllCanClose: Boolean;
-  ClosingTab: TPaneHostTab;
+  State: IDeferredTabClose;
+  Identity: IInterface;
 begin
-  if Button <> TMouseButton.mbLeft then Exit;
+  if (Button <> TMouseButton.mbLeft) or (csDestroying in ComponentState) then Exit;
   if not (Sender is TControl) then Exit;
-
+  // A released button can outlive the tab-bar rebuild that detached it.
+  // Never reinterpret its old Tag as the index of a replacement tab.
+  if not (TControl(Sender).Parent is TRectangle) or
+     (TControl(Sender).Parent.Parent <> FTabBar) or
+     (FTabButtons.IndexOf(TRectangle(TControl(Sender).Parent)) < 0) then Exit;
   TabIndex := TControl(Sender).Tag;
-  AllCanClose := True;
-
-  if (FTabs <> nil) and (TabIndex >= 0) and (TabIndex < FTabs.Count) then
-  begin
-    if FTabs[TabIndex].Tree <> nil then
-      FTabs[TabIndex].Tree.EnumerateLeaves(
-        procedure(ALeaf: TPaneLeaf)
-        begin
-          if (ALeaf.Content <> nil) and not ALeaf.Content.CanClose then
-            AllCanClose := False;
-        end);
-  end;
-
-  if not AllCanClose then Exit;
-
-  ClosingTab := FTabs[TabIndex];
-  (* MouseDown belongs to a tab button that CloseTab rebuilds and frees.
-     Defer closing until FMX has returned from the button event. *)
-  TThread.ForceQueue(nil, TThreadProcedure(
-    procedure
-    var
-      ClosingIndex: Integer;
-    begin
-      if (csDestroying in ComponentState) or (FTabs = nil) then Exit;
-      ClosingIndex := FTabs.IndexOf(ClosingTab);
-      if ClosingIndex >= 0 then
-        CloseTab(ClosingIndex);
-    end));
+  if (FTabs = nil) or (TabIndex < 0) or (TabIndex >= FTabs.Count) then Exit;
+  if FDeferredTabClose = nil then
+    FDeferredTabClose := TDeferredTabClose.Create(Self);
+  State := FDeferredTabClose as IDeferredTabClose;
+  Identity := FTabs[TabIndex].FCloseIdentity;
+  State.Request(Identity);
 end;
 
 procedure TnbDockingPaneHost.HandleTabCloseButtonMouseEnter(Sender: TObject);
@@ -2566,6 +2931,7 @@ begin
   if TargetIsRoot then
   begin
     SplitRoot(Hit.Direction, Content);
+    if ActiveLeafContent = Content then Content.FocusAfterDock;
     Exit;
   end;
 
@@ -2577,13 +2943,18 @@ begin
     Exit;
   end;
 
-  FActiveLeaf := TargetLeaf;
-  SplitActive(Hit.Direction, Content);
-  RebuildTabButtons;
+  // The drop target may differ from the active pane. Keep the latter
+  // until InternalSetActive deactivates it and selects the new leaf.
+  SplitAt(TargetLeaf, Hit.Direction, Content);
+  if ActiveLeafContent = Content then Content.FocusAfterDock;
 end;
 
 procedure TnbDockingPaneHost.CancelTabDrag;
 begin
+  {$IFDEF MACOS}
+  if FTabDragTimer <> nil then FTabDragTimer.Enabled := False;
+  FTabDragIdentity := nil;
+  {$ENDIF}
   ClearDropOverlay;
   FTabDragIndex := -1;
   FTabDragActive := False;
@@ -2792,7 +3163,11 @@ var
 begin
   if (FTabBar = nil) or (FTabButtons = nil) or (FTabs = nil) then Exit;
 
-  FTabButtons.Clear;
+  // A rebuild can run inside a tab's MouseUp/MouseDown callback. FMX still
+  // accesses that control after the callback returns. Release detaches it now
+  // and lets the FMX release pool destroy it after event dispatch completes.
+  while FTabButtons.Count > 0 do
+    FTabButtons.Extract(FTabButtons[FTabButtons.Count - 1]).Release;
   if not FVisibleTabs then Exit;
 
   BarSize := FTabBarSize;
@@ -2801,7 +3176,12 @@ begin
   begin
     if IsEmptyTab(FTabs[I]) then Continue;
 
+    {$IFDEF MACOS}
+    Btn := TPaneTabButton.Create(Self);
+    Btn.DragMode := TDragMode.dmAutomatic;
+    {$ELSE}
     Btn := TRectangle.Create(Self);
+    {$ENDIF}
     FTabButtons.Add(Btn);
     Btn.Parent := FTabBar;
     Btn.Stored := False;
@@ -3075,8 +3455,6 @@ end;
 
 function TnbDockingPaneHost.SplitActive(ADirection: TSplitDirection;
   ANewContent: TnbDockingPaneContent): TPaneLeaf;
-var
-  NewLeaf: TPaneLeaf;
 begin
   Result := nil;
   if FActiveLeaf = nil then Exit;
@@ -3088,10 +3466,18 @@ begin
     if ANewContent = nil then Exit;
   end;
 
+  Result := SplitAt(FActiveLeaf, ADirection, ANewContent);
+end;
+
+function TnbDockingPaneHost.SplitAt(ATarget: TPaneLeaf;
+  ADirection: TSplitDirection; ANewContent: TnbDockingPaneContent): TPaneLeaf;
+var
+  NewLeaf: TPaneLeaf;
+begin
   ANewContent.Parent := nil;
   WireContent(ANewContent);
 
-  NewLeaf := FTree.SplitLeaf(FActiveLeaf, ADirection, ANewContent);
+  NewLeaf := FTree.SplitLeaf(ATarget, ADirection, ANewContent);
   Result := NewLeaf;
   InternalSetActive(NewLeaf);
   if (FTabs <> nil) and (FActiveTabIndex >= 0)
@@ -3122,17 +3508,13 @@ procedure TnbDockingPaneHost.CloseActive;
 var
   ToClose: TPaneLeaf;
   ToCloseContent: TnbDockingPaneContent;
-  QueuedContent: TnbDockingPaneContent;
-  FreeProc: TThreadProcedure;
+  Index: Integer;
 begin
   if FActiveLeaf = nil then Exit;
+  Index := FActiveTabIndex;
+  if not PrepareClose(Index, FActiveLeaf) then Exit;
   ToClose := FActiveLeaf;
   ToCloseContent := ToClose.Content;
-  if (ToCloseContent <> nil) and (not ToCloseContent.CanClose) then Exit;
-
-  if (FTree <> nil) and (FTree.LeafCount <= 1)
-     and Assigned(FOnTabClosed) then
-    FOnTabClosed(Self, FActiveTabIndex);
 
   if ToCloseContent <> nil then
   begin
@@ -3157,13 +3539,7 @@ begin
      кнопку, FMX вернётся в TSpeedButton.Click → AV. *)
   if ToCloseContent <> nil then
   begin
-    QueuedContent := ToCloseContent;
-    FreeProc :=
-      procedure
-      begin
-        QueuedContent.Free;
-      end;
-    TThread.ForceQueue(TThread.CurrentThread, FreeProc);
+    ToCloseContent.Release;
   end;
 
   if FTree <> nil then

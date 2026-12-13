@@ -1,0 +1,16 @@
+<Project xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <PropertyGroup>
+    <ProjectGuid>{FD1522DA-A0CA-4999-BEAD-A081163715C3}</ProjectGuid>
+    <MainSource>TabGroupLifetimeSmoke.dpr</MainSource><Base>True</Base>
+    <Config>Debug</Config><Platform>Win64</Platform>
+    <AppType>Application</AppType><FrameworkType>FMX</FrameworkType>
+    <ProjectVersion>20.5</ProjectVersion>
+    <DCC_Namespace>System;Xml;Data;FMX</DCC_Namespace>
+    <DCC_UnitSearchPath>..\..\src</DCC_UnitSearchPath>
+    <DCC_ExeOutput>..\..\bin\TabGroupLifetimeSmoke</DCC_ExeOutput>
+    <DCC_DcuOutput>..\..\dcu\TabGroupLifetimeSmoke</DCC_DcuOutput>
+    <BT_BuildType>Debug</BT_BuildType>
+  </PropertyGroup>
+  <ItemGroup><DelphiCompile Include="$(MainSource)"><MainSource>MainSource</MainSource></DelphiCompile></ItemGroup>
+  <Import Project="$(BDS)\Bin\CodeGear.Delphi.Targets" />
+</Project>

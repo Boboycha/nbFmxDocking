@@ -58,6 +58,9 @@ type
     FMacResizeInstalled: Boolean;
     FMacUpdating: Boolean;
     FMacWindowObserver: TObject;
+    FMacFirstMouseView, FMacFirstMouseOriginalClass, FMacFirstMouseClass: Pointer;
+    procedure InstallMacFirstMouse;
+    procedure RemoveMacFirstMouse;
     procedure SetupMacWindow;
     procedure UpdateMacSystemButtons;
     procedure MacFinishWindowDrag;
@@ -192,6 +195,67 @@ uses
   Macapi.AppKit, Macapi.Foundation, Macapi.CocoaTypes, Macapi.ObjectiveC, Macapi.Helpers, Macapi.ObjCRuntime,
   FMX.Platform.Mac, FMX.Helpers.Mac;
 {$ENDIF}
+{$IFDEF MACOS}
+function nbSetNativeClass(Obj, Cls: Pointer): Pointer; cdecl;
+  external '/usr/lib/libobjc.dylib' name 'object_setClass';
+
+function nbAcceptFirstMouse(Self, Cmd, Event: Pointer): Boolean; cdecl;
+begin
+  Result := True;
+end;
+
+procedure TnbWindowTitleBar.InstallMacFirstMouse;
+var
+  View, Base, Sub: Pointer;
+  Name: UTF8String;
+begin
+  if (FForm = nil) or (FDockingHost = nil) then Exit;
+  View := NSObjectToID(WindowHandleToPlatform(FForm.Handle).View);
+  if (View = nil) or (FMacFirstMouseView = View) then Exit;
+  RemoveMacFirstMouse;
+  Base := object_getClass(View);
+  Name := UTF8String('nbDockingFirstMouse_' + string(UTF8String(class_getName(Base))));
+  Sub := objc_getClass(MarshaledAString(Name));
+  if Sub = nil then
+  begin
+    Sub := objc_allocateClassPair(Base, MarshaledAString(Name), 0);
+    if Sub = nil then Exit;
+    if class_addMethod(Sub, sel_getUid('acceptsFirstMouse:'),
+      @nbAcceptFirstMouse, 'B@:@') = 0 then
+    begin
+      objc_disposeClassPair(Sub);
+      Exit;
+    end;
+    objc_registerClassPair(Sub);
+  end;
+  // Only this window's FMX view changes class. No process-wide method swizzle,
+  // extra ivars or native drag session; the inherited view retains its lifetime.
+  FMacFirstMouseView := View;
+  FMacFirstMouseOriginalClass := Base;
+  FMacFirstMouseClass := Sub;
+  nbSetNativeClass(View, Sub);
+end;
+
+procedure TnbWindowTitleBar.RemoveMacFirstMouse;
+var Handle: TMacWindowHandle; View: Pointer;
+begin
+  if (FMacFirstMouseView <> nil) and (FForm <> nil) and
+    not (csDestroying in FForm.ComponentState) then
+  begin
+    Handle := WindowHandleToPlatform(FForm.Handle);
+    if Handle <> nil then
+    begin
+      View := NSObjectToID(Handle.View);
+      if (View = FMacFirstMouseView) and (object_getClass(View) = FMacFirstMouseClass) then
+        nbSetNativeClass(View, FMacFirstMouseOriginalClass);
+    end;
+  end;
+  FMacFirstMouseView := nil;
+  FMacFirstMouseOriginalClass := nil;
+  FMacFirstMouseClass := nil;
+end;
+{$ENDIF}
+
 { TnbWindowTitleBar }
 
 constructor TnbWindowTitleBar.Create(AOwner: TComponent);
@@ -1407,6 +1471,7 @@ end;
 procedure TnbWindowTitleBar.RemoveMacTitleHandlers;
 var WinHandle: TMacWindowHandle;
 begin
+  RemoveMacFirstMouse;
   if FMacMovableSaved then
   begin
     if (FForm <> nil) and not (csDestroying in FForm.ComponentState) then
@@ -1587,6 +1652,7 @@ begin
     Wnd.setTitleVisibility(NSWindowTitleHidden);
     Wnd.setTitlebarAppearsTransparent(True);
     InstallMacTitleHandlers;
+    InstallMacFirstMouse;
     if not FMacMovableSaved then
     begin
       FMacOriginalMovable := Wnd.isMovable;
