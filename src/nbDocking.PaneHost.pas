@@ -232,8 +232,6 @@ type
     procedure CancelTabDrag;
     function SplitAt(ATarget: TPaneLeaf; ADirection: TSplitDirection;
       ANewContent: TnbDockingPaneContent): TPaneLeaf;
-    function SplitRoot(ADirection: TSplitDirection;
-      ANewContent: TnbDockingPaneContent): TPaneLeaf;
     procedure HandleTabCloseButtonMouseDown(Sender: TObject; Button: TMouseButton;
       Shift: TShiftState; X, Y: Single);
     procedure HandleTabCloseButtonMouseEnter(Sender: TObject);
@@ -267,6 +265,7 @@ type
     procedure DetachAllContents;
     procedure RebuildVisualTree;
     procedure RebuildFocusVisualTree;
+    procedure RefreshFocusSidebar;
     function BuildNode(ANode: TPaneNode; AContainer: TFmxObject;
       AAlign: TAlignLayout; ASize: Single): TFmxObject;
     function BuildLeaf(ALeaf: TPaneLeaf; AContainer: TFmxObject;
@@ -322,6 +321,10 @@ type
     procedure ReplaceTreeRoot(ANode: TPaneNode; AActiveLeaf: TPaneLeaf = nil);
     procedure ReplaceTabTree(AIndex: Integer; ANode: TPaneNode;
       AActiveLeaf: TPaneLeaf = nil);
+    function SplitRoot(ADirection: TSplitDirection;
+      ANewContent: TnbDockingPaneContent): TPaneLeaf;
+    function SplitTabInBackground(AIndex: Integer; ADirection: TSplitDirection;
+      ANewContent: TnbDockingPaneContent): TPaneLeaf;
     function SplitActive(ADirection: TSplitDirection;
       ANewContent: TnbDockingPaneContent = nil): TPaneLeaf;
     procedure SetLeafLogicalSize(ALeaf: TPaneLeaf; ASize: Single);
@@ -356,6 +359,8 @@ type
       out AActiveLeaf: TPaneLeaf): TPaneNode;
     procedure UpdateExternalTabDrag(const AScreenPoint: TPointF);
     procedure CancelExternalTabDrag;
+    // True with index -1 denotes free strip space, including the add button.
+    function TryTabDropAt(const AScreenPoint: TPointF; out AIndex: Integer): Boolean;
     function IsScreenPointOverTabBar(
       const AScreenPoint: TPointF): Boolean;
     function DockTreeAtScreenPoint(const AScreenPoint: TPointF;
@@ -460,6 +465,8 @@ type
     procedure BeginAutoDrag; override;
   end;
   {$ENDIF}
+  TPaneFocusSidebar = class(TLayout);
+
   IDeferredTabClose = interface
     ['{AC3841BB-4377-43BC-9AE6-6B40867DF279}']
     function IndexOf(const AIdentity: IInterface): Integer;
@@ -1562,11 +1569,8 @@ begin
     if (Leaf <> nil) and (Leaf = FActiveLeaf) then
       SyncBgFromContent(Sender);
   end;
-  if FFocusMode then
-  begin
-    if (Leaf <> nil) and (Leaf = FActiveLeaf) then
-      RebuildVisualTree;
-  end;
+  if FFocusMode and (Leaf <> nil) and not FBuilding then
+    RefreshFocusSidebar;
   if (FTabs <> nil) then
     for var I := 0 to FTabs.Count - 1 do
       UpdateTabCaptionFromTree(FTabs[I]);
@@ -2176,6 +2180,23 @@ end;
 procedure TnbDockingPaneHost.CancelExternalTabDrag;
 begin
   ClearDropOverlay;
+end;
+
+function TnbDockingPaneHost.TryTabDropAt(const AScreenPoint: TPointF;
+  out AIndex: Integer): Boolean;
+begin
+  AIndex := -1;
+  Result := IsPointOverTabBar(AScreenPoint);
+  if not Result then Exit;
+  if FAddButton.Visible and FAddButton.LocalRect.Contains(
+    FAddButton.ScreenToLocal(AScreenPoint)) then Exit;
+  // Empty tabs have no button, so the position in FTabButtons is not the tab index.
+  for var Btn in FTabButtons do
+    if Btn.Visible and Btn.LocalRect.Contains(Btn.ScreenToLocal(AScreenPoint)) then
+    begin
+      AIndex := Btn.Tag;
+      Exit;
+    end;
 end;
 
 function TnbDockingPaneHost.IsScreenPointOverTabBar(
@@ -3486,6 +3507,27 @@ begin
   RebuildTabButtons;
 end;
 
+function TnbDockingPaneHost.SplitTabInBackground(AIndex: Integer;
+  ADirection: TSplitDirection; ANewContent: TnbDockingPaneContent): TPaneLeaf;
+begin
+  Result := nil;
+  var Tree := TabTree(AIndex);
+  if (Tree = nil) or (Tree.Root = nil) or (ANewContent = nil) then Exit;
+  ANewContent.Parent := nil;
+  WireContent(ANewContent);
+  // The host renders only FTree. Leave both tabs' active leaves untouched.
+  var SavedOnChanged := Tree.OnChanged;
+  Tree.OnChanged := nil;
+  try
+    Result := Tree.SplitRoot(ADirection, ANewContent);
+  finally
+    Tree.OnChanged := SavedOnChanged;
+  end;
+  UpdateTabCaptionFromTree(FTabs[AIndex]);
+  if Tree = FTree then RebuildVisualTree;
+  RebuildTabButtons;
+end;
+
 function TnbDockingPaneHost.SplitRoot(ADirection: TSplitDirection;
   ANewContent: TnbDockingPaneContent): TPaneLeaf;
 begin
@@ -3892,10 +3934,20 @@ begin
   if not (Sender is TPaneFocusItem) then Exit;
 
   Item := TPaneFocusItem(Sender);
-  if Item.Leaf = nil then Exit;
+  if not FFocusMode or FBuilding or (Item.Leaf = nil) or
+     (Item.Leaf = FActiveLeaf) then Exit;
 
+  // FMX still uses the clicked item after OnMouseDown returns.
+  // Keep the sidebar and the visible slot alive through MouseUp.
+  var Slot := FindSlotFor(FRootLayout, FActiveLeaf);
+  if (Slot = nil) or (Item.Leaf.Content = nil) then Exit;
+  if FActiveLeaf.Content <> nil then
+    FActiveLeaf.Content.Parent := nil;
+  Slot.TagObject := Item.Leaf;
+  Item.Leaf.Content.Parent := Slot;
+  Item.Leaf.Content.Align := TAlignLayout.Client;
   InternalSetActive(Item.Leaf);
-  RebuildVisualTree;
+  RefreshFocusSidebar;
 end;
 
 function TnbDockingPaneHost.LeafBounds(ALeaf: TPaneLeaf): TRectF;
@@ -4068,15 +4120,11 @@ begin
   end;
 end;
 
-procedure TnbDockingPaneHost.RebuildFocusVisualTree;
+procedure TnbDockingPaneHost.RefreshFocusSidebar;
 var
-  Sidebar: TLayout;
-  SidebarBg: TRectangle;
-  TitleLabel, ItemTitle, ItemSubTitle: TLabel;
+  Sidebar, Child, Field: TFmxObject;
   Item: TPaneFocusItem;
-  TopOffset: Single;
-  CountText: string;
-  Bg, TextColor, Surface, Selected, Muted, Accent: TAlphaColor;
+  Bg, TextColor, Surface, Selected, Muted: TAlphaColor;
 
   function Blend(C1, C2: TAlphaColor; W2: Single): TAlphaColor;
   var
@@ -4092,11 +4140,7 @@ var
       Round((C1 and $FF) * W1 + (C2 and $FF) * W2);
   end;
 begin
-  if FActiveLeaf = nil then
-    FActiveLeaf := FTree.FirstLeaf;
-  if FActiveLeaf = nil then Exit;
-
-  CountText := FTree.LeafCount.ToString;
+  if (FActiveLeaf = nil) or (FRootLayout = nil) then Exit;
   if FActiveLeaf.Content <> nil then
   begin
     Bg := FActiveLeaf.Content.HeaderBgColor;
@@ -4111,9 +4155,49 @@ begin
   Surface := Blend(Bg, TextColor, 0.08);
   Selected := Blend(Bg, TextColor, 0.16);
   Muted := Blend(TextColor, Bg, 0.42);
-  Accent := TextColor;
 
-  Sidebar := TLayout.Create(Self);
+  for Sidebar in FRootLayout.Children do
+    if Sidebar is TPaneFocusSidebar then
+      for Child in Sidebar.Children do
+        if Child is TPaneFocusItem then
+        begin
+          Item := TPaneFocusItem(Child);
+          if Item.Leaf = FActiveLeaf then
+            Item.Fill.Color := Selected
+          else
+            Item.Fill.Color := TAlphaColor(0);
+          for Field in Item.Children do
+            if Field is TLabel then
+              if TLabel(Field).Align = TAlignLayout.Top then
+              begin
+                TLabel(Field).TextSettings.FontColor := TextColor;
+                if Item.Leaf.Content <> nil then
+                  TLabel(Field).Text := Item.Leaf.Content.Caption;
+              end
+              else
+                TLabel(Field).TextSettings.FontColor := Muted;
+        end
+        else if Child is TRectangle then
+          TRectangle(Child).Fill.Color := Surface
+        else if Child is TLabel then
+          TLabel(Child).TextSettings.FontColor := Muted;
+end;
+
+procedure TnbDockingPaneHost.RebuildFocusVisualTree;
+var
+  Sidebar: TLayout;
+  SidebarBg: TRectangle;
+  TitleLabel, ItemTitle, ItemSubTitle: TLabel;
+  Item: TPaneFocusItem;
+  TopOffset: Single;
+  CountText: string;
+begin
+  if FActiveLeaf = nil then
+    FActiveLeaf := FTree.FirstLeaf;
+  if FActiveLeaf = nil then Exit;
+
+  CountText := FTree.LeafCount.ToString;
+  Sidebar := TPaneFocusSidebar.Create(Self);
   Sidebar.Parent := FRootLayout;
   Sidebar.Align := TAlignLayout.Left;
   Sidebar.Width := 210;
@@ -4122,7 +4206,6 @@ begin
   SidebarBg := TRectangle.Create(Self);
   SidebarBg.Parent := Sidebar;
   SidebarBg.Align := TAlignLayout.Contents;
-  SidebarBg.Fill.Color := Surface;
   SidebarBg.Stroke.Kind := TBrushKind.None;
   SidebarBg.HitTest := False;
   SidebarBg.SendToBack;
@@ -4134,7 +4217,6 @@ begin
   TitleLabel.Text := 'Panels - ' + CountText;
   TitleLabel.StyledSettings := [];
   TitleLabel.TextSettings.Font.Size := 12;
-  TitleLabel.TextSettings.FontColor := Muted;
   TitleLabel.TextSettings.VertAlign := TTextAlign.Center;
   TitleLabel.HitTest := False;
 
@@ -4162,11 +4244,6 @@ begin
       Item.Stroke.Kind := TBrushKind.None;
       Item.HitTest := True;
       Item.OnMouseDown := HandleFocusItemMouseDown;
-      if ALeaf = FActiveLeaf then
-        Item.Fill.Color := Selected
-      else
-        Item.Fill.Color := TAlphaColor(0);
-
       ItemTitle := TLabel.Create(Self);
       ItemTitle.Parent := Item;
       ItemTitle.Align := TAlignLayout.Top;
@@ -4175,10 +4252,6 @@ begin
       ItemTitle.Text := CaptionText;
       ItemTitle.StyledSettings := [];
       ItemTitle.TextSettings.Font.Size := 12;
-      if ALeaf = FActiveLeaf then
-        ItemTitle.TextSettings.FontColor := Accent
-      else
-        ItemTitle.TextSettings.FontColor := TextColor;
       ItemTitle.TextSettings.VertAlign := TTextAlign.Center;
       ItemTitle.HitTest := False;
 
@@ -4189,13 +4262,13 @@ begin
       ItemSubTitle.Text := 'content';
       ItemSubTitle.StyledSettings := [];
       ItemSubTitle.TextSettings.Font.Size := 11;
-      ItemSubTitle.TextSettings.FontColor := Muted;
       ItemSubTitle.TextSettings.VertAlign := TTextAlign.Center;
       ItemSubTitle.HitTest := False;
 
       TopOffset := TopOffset + 52;
     end);
 
+  RefreshFocusSidebar;
   BuildLeaf(FActiveLeaf, FRootLayout, TAlignLayout.Client, 0);
   if FActiveLeaf.Content <> nil then
     FActiveLeaf.Content.SetActive(True);

@@ -14,6 +14,7 @@ type
     Watched: TComponent;
     Destroyed: Boolean;
     Phase: Integer;
+    procedure CheckFocusClicks;
     procedure Tick(Sender: TObject);
     procedure Check(Condition: Boolean; const Message: string);
   protected
@@ -67,6 +68,45 @@ begin
   inherited;
 end;
 
+procedure TProbe.CheckFocusClicks;
+var
+  I, J: Integer;
+  Item: TPaneFocusItem;
+  Target, Previous: TnbDockingPaneContent;
+begin
+  Host.FocusMode := True;
+  for I := 1 to 12 do
+  begin
+    Previous := Host.ActiveLeafContent;
+    Item := nil;
+    for J := 0 to Host.ComponentCount - 1 do
+      if Host.Components[J] is TPaneFocusItem then
+      begin
+        Item := TPaneFocusItem(Host.Components[J]);
+        if Item.Leaf.Content <> Previous then Break;
+      end;
+    Check(Item <> nil, 'Missing focus item');
+    Target := Item.Leaf.Content;
+    Check(Target <> Previous, 'Missing focus peer');
+    Watched := Item;
+    Destroyed := False;
+    Item.FreeNotification(Self);
+    Item.OnMouseDown(Item, TMouseButton.mbLeft, [ssLeft], 8, 8);
+    Check(not Destroyed, 'Focus item freed inside MouseDown');
+    Check((Target.Parent <> nil) and (Previous.Parent = nil) and
+      (Target = Host.ActiveLeafContent), 'Incorrect visible focus content');
+    Target.Caption := 'Focused ' + I.ToString;
+    Check(not Destroyed, 'Caption update destroyed focus item');
+    TControlAccess(Item).MouseUp(TMouseButton.mbLeft, [], 8, 8);
+    TControlAccess(Item).MouseDown(TMouseButton.mbLeft, [ssLeft], 8, 8);
+    Check(not Destroyed, 'Repeated click destroyed focus item');
+    TControlAccess(Item).MouseUp(TMouseButton.mbLeft, [], 8, 8);
+  end;
+  Host.FocusMode := False;
+  Check(Destroyed and (Host.Tree.LeafCount = 4), 'Focus exit changed group');
+  Writeln(Output, 'FOCUS SIDEBAR PASS');
+end;
+
 procedure TProbe.Tick(Sender: TObject);
 var
   Child: TFmxObject;
@@ -104,6 +144,7 @@ begin
       Exit;
     end;
     Check(Destroyed, 'Final retired button was not released');
+    CheckFocusClicks;
     // Destruction before the deferred release runs must also be safe.
     Host.RefreshTabLayout;
     FreeAndNil(Host);
